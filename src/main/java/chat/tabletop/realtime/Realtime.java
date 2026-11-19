@@ -1,0 +1,156 @@
+package chat.tabletop.realtime;
+
+import com.fasterxml.jackson.databind.ObjectMapper;
+import java.io.IOException;
+import java.nio.charset.StandardCharsets;
+import java.util.Map;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.atomic.AtomicBoolean;
+import org.slf4j.LoggerFactory;
+import org.springframework.context.event.ContextClosedEvent;
+import org.springframework.context.event.EventListener;
+import org.springframework.dao.DataAccessException;
+import org.springframework.data.redis.connection.Message;
+import org.springframework.data.redis.connection.MessageListener;
+import org.springframework.data.redis.connection.SubscriptionListener;
+import org.springframework.scheduling.annotation.Scheduled;
+import org.springframework.stereotype.Component;
+
+@Component
+class Realtime implements MessageListener, SubscriptionListener {
+    enum End { ACCESS, RECONNECT }
+
+    interface Stream {
+        void ready() throws IOException;
+        void send(String payload) throws IOException;
+        void heartbeat() throws IOException;
+        void close(End reason);
+    }
+
+    private record Connection(String key, ChannelAccess.Identity identity, Stream stream) {}
+
+    private final Map<String, Connection> streams = new ConcurrentHashMap<>();
+    private final AtomicBoolean subscribedBefore = new AtomicBoolean();
+    private final AtomicBoolean resync = new AtomicBoolean();
+    private final AtomicBoolean draining = new AtomicBoolean();
+    private final ChannelAccess access;
+    private final ObjectMapper json;
+
+    Realtime(ChannelAccess access, ObjectMapper json) {
+        this.access = access;
+        this.json = json;
+    }
+
+    void register(String key, ChannelAccess.Identity identity, Stream stream) {
+        var connection = new Connection(key, identity, stream);
+        synchronized (connection) {
+            streams.put(key, connection);
+            if (!verify(connection)) return;
+            try {
+                access.touch(identity.user());
+                stream.ready();
+            } catch (IOException | IllegalStateException | DataAccessException error) {
+                close(connection, End.RECONNECT);
+            }
+        }
+    }
+
+    void unregister(String key) {
+        streams.remove(key);
+    }
+
+    @Override
+    public void onMessage(Message notification, byte[] pattern) {
+        byte[] body = notification.getBody();
+        try {
+            var event = json.readTree(body);
+            if (event == null) return;
+            switch (event.path("type").asText()) {
+                case "message" -> {
+                    long channel = event.path("message").path("channelId").asLong();
+                    if (channel > 0) broadcast(channel, new String(body, StandardCharsets.UTF_8));
+                }
+                case "pins" -> {
+                    long channel = event.path("channelId").asLong();
+                    if (channel > 0) broadcast(channel, new String(body, StandardCharsets.UTF_8));
+                }
+                case "access" -> streams.values().forEach(this::verify);
+                default -> { }
+            }
+        } catch (IOException error) {
+            LoggerFactory.getLogger(Realtime.class).warn("Unable to decode a realtime event");
+        }
+    }
+
+    private void broadcast(long channel, String payload) {
+        for (var connection : streams.values()) {
+            if (connection.identity().channel() != channel) continue;
+            synchronized (connection) {
+                if (!verify(connection)) continue;
+                try {
+                    connection.stream().send(payload);
+                } catch (IOException | IllegalStateException error) {
+                    close(connection, End.RECONNECT);
+                }
+            }
+        }
+    }
+
+    @Override
+    public void onChannelSubscribed(byte[] channel, long count) {
+        if (subscribedBefore.getAndSet(true)) requireResync();
+    }
+
+    void requireResync() {
+        resync.set(true);
+    }
+
+    @Scheduled(fixedDelay = 15000)
+    void heartbeat() {
+        if (resync.getAndSet(false)) {
+            // Redis Pub/Sub cannot replay gaps. Reconnecting clients reload PostgreSQL history.
+            reconnectClients();
+            return;
+        }
+        for (var connection : streams.values()) {
+            synchronized (connection) {
+                if (!verify(connection)) continue;
+                try {
+                    connection.stream().heartbeat();
+                    access.touch(connection.identity().user());
+                } catch (IOException | IllegalStateException | DataAccessException error) {
+                    close(connection, End.RECONNECT);
+                }
+            }
+        }
+    }
+
+    @EventListener(ContextClosedEvent.class)
+    void drain() {
+        draining.set(true);
+        reconnectClients();
+    }
+
+    private void reconnectClients() {
+        streams.values().forEach(connection -> close(connection, End.RECONNECT));
+    }
+
+    private boolean verify(Connection connection) {
+        synchronized (connection) {
+            if (streams.get(connection.key()) != connection) return false;
+            try {
+                if (!draining.get() && access.allowed(connection.identity())) return true;
+                close(connection, draining.get() ? End.RECONNECT : End.ACCESS);
+            } catch (DataAccessException error) {
+                close(connection, End.RECONNECT);
+            }
+            return false;
+        }
+    }
+
+    private void close(Connection connection, End reason) {
+        synchronized (connection) {
+            if (streams.remove(connection.key(), connection)) connection.stream().close(reason);
+        }
+    }
+}
