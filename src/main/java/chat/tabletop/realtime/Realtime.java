@@ -70,6 +70,10 @@ class Realtime implements MessageListener, SubscriptionListener {
                     long channel = event.path("message").path("channelId").asLong();
                     if (channel > 0) broadcast(channel, new String(body, StandardCharsets.UTF_8));
                 }
+                case "pins" -> {
+                    long channel = event.path("channelId").asLong();
+                    if (channel > 0) broadcast(channel, new String(body, StandardCharsets.UTF_8));
+                }
                 case "access" -> streams.values().forEach(this::verify);
                 default -> { }
             }
