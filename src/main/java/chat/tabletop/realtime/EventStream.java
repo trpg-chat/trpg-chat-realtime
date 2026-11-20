@@ -30,7 +30,7 @@ class EventStream {
 
     @GetMapping(path = "/events", produces = MediaType.TEXT_EVENT_STREAM_VALUE)
     SseEmitter events(HttpServletRequest request, HttpServletResponse response) {
-        var identity = access.connect(request);
+        var identity = access.connect(request, "unread".equals(request.getParameter("scope")));
         response.setHeader("Cache-Control", "no-store, no-transform");
         response.setHeader("X-Accel-Buffering", "no");
         var emitter = new SseEmitter(0L);
