@@ -3,6 +3,7 @@ package chat.tabletop.realtime;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
+import java.util.ArrayList;
 import java.util.Map;
 import java.util.Objects;
 import java.util.concurrent.ConcurrentHashMap;
@@ -20,6 +21,7 @@ import org.springframework.stereotype.Component;
 @Component
 class Realtime implements MessageListener, SubscriptionListener {
     private static final String UNREAD_CHANGED = "{\"type\":\"unread\"}";
+    private static final String PERMISSIONS_CHANGED = "{\"type\":\"permissions\"}";
     enum End { ACCESS, RECONNECT }
 
     interface Stream {
@@ -81,16 +83,12 @@ class Realtime implements MessageListener, SubscriptionListener {
                         }
                     }
                 }
-                case "pins" -> {
+                case "pins", "tabletop" -> {
                     long channel = event.path("channelId").asLong();
                     if (channel > 0) broadcast(channel, new String(body, StandardCharsets.UTF_8));
                 }
                 case "read" -> notifyAccountUnread(event.path("userId").asLong());
-                case "access" -> {
-                    for (var connection : streams.values()) {
-                        if (verify(connection) && connection.identity().channel() == null) deliver(connection, UNREAD_CHANGED);
-                    }
-                }
+                case "access" -> accessChanged(event.path("serverId").asLong(), event.path("formerMember").asLong());
                 default -> { }
             }
         } catch (IOException error) {
@@ -120,6 +118,28 @@ class Realtime implements MessageListener, SubscriptionListener {
             }
         } catch (DataAccessException error) {
             candidates.forEach(connection -> close(connection, End.RECONNECT));
+        }
+    }
+
+    private void accessChanged(long server, long formerMember) {
+        var accounts = new ArrayList<Connection>();
+        for (var connection : streams.values()) {
+            if (verify(connection) && connection.identity().channel() == null) {
+                deliver(connection, UNREAD_CHANGED);
+                accounts.add(connection);
+            }
+        }
+        if (server == 0 || accounts.isEmpty()) return;
+        try {
+            var hashes = accounts.stream().map(connection -> connection.identity().sessionHash()).distinct().toList();
+            var allowed = access.serverSessions(server, hashes);
+            for (var connection : accounts) {
+                if (connection.identity().user() == formerMember || allowed.contains(connection.identity().sessionHash())) {
+                    deliver(connection, PERMISSIONS_CHANGED);
+                }
+            }
+        } catch (DataAccessException error) {
+            accounts.forEach(connection -> close(connection, End.RECONNECT));
         }
     }
 

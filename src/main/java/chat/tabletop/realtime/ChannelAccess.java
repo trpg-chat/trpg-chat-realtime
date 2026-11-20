@@ -77,8 +77,17 @@ class ChannelAccess {
                 JOIN sessions auth ON auth.user_id=u.id
                 WHERE c.id=? AND auth.token_hash=ANY(string_to_array(?, ',')) AND auth.expires_at>now()
                   AND NOT s.disabled AND NOT c.archived AND NOT u.banned
-                  AND (NOT c.private_channel OR m.role IN ('ADMIN','OWNER'))
+                  AND 'VIEW_CHANNEL'=ANY(trpg_channel_permissions(c.id,u.id))
                 """, String.class, channel, String.join(",", sessionHashes)));
+    }
+
+    Set<String> serverSessions(long server, List<String> sessionHashes) {
+        return Set.copyOf(jdbc.queryForList("""
+                SELECT auth.token_hash FROM members m JOIN users u ON u.id=m.user_id
+                JOIN sessions auth ON auth.user_id=u.id JOIN servers s ON s.id=m.server_id
+                WHERE m.server_id=? AND auth.token_hash=ANY(string_to_array(?, ','))
+                  AND auth.expires_at>now() AND NOT u.banned AND NOT s.disabled
+                """, String.class, server, String.join(",", sessionHashes)));
     }
 
     void touch(long user) {
