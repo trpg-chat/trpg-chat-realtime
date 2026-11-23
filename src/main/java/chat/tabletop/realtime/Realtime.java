@@ -22,6 +22,7 @@ import org.springframework.stereotype.Component;
 class Realtime implements MessageListener, SubscriptionListener {
     private static final String UNREAD_CHANGED = "{\"type\":\"unread\"}";
     private static final String PERMISSIONS_CHANGED = "{\"type\":\"permissions\"}";
+    private static final String NOTIFICATIONS_CHANGED = "{\"type\":\"notifications\"}";
     enum End { ACCESS, RECONNECT }
 
     interface Stream {
@@ -96,6 +97,7 @@ class Realtime implements MessageListener, SubscriptionListener {
                     if (channel > 0) broadcast(channel, new String(body, StandardCharsets.UTF_8));
                 }
                 case "realtime-placement" -> reconnectServer(event.path("serverId").asLong());
+                case "notifications" -> notifyAccounts(NOTIFICATIONS_CHANGED);
                 case "read" -> notifyAccountUnread(event.path("userId").asLong());
                 case "access" -> accessChanged(event.path("serverId").asLong(), event.path("formerMember").asLong());
                 default -> { }
@@ -149,6 +151,12 @@ class Realtime implements MessageListener, SubscriptionListener {
             }
         } catch (DataAccessException error) {
             accounts.forEach(connection -> close(connection, End.RECONNECT));
+        }
+    }
+
+    private void notifyAccounts(String payload) {
+        for (var connection : streams.values()) {
+            if (connection.identity().channel() == null && verify(connection)) deliver(connection, payload);
         }
     }
 
