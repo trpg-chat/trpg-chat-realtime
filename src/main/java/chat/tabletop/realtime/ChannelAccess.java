@@ -21,7 +21,7 @@ import org.springframework.web.server.ResponseStatusException;
 
 @Component
 class ChannelAccess {
-    record Identity(Long channel, long user, String sessionHash) {}
+    record Identity(Long channel, Long server, long user, String sessionHash) {}
 
     private static final RedisScript<Long> RATE = RedisScript.of("""
             local count = redis.call('INCR', KEYS[1])
@@ -48,7 +48,10 @@ class ChannelAccess {
             Long count = redis.execute(RATE, List.of("trpg:limit:socket:" + hash(Long.toString(user))), "60");
             if (count == null) throw new ResponseStatusException(HttpStatus.SERVICE_UNAVAILABLE);
             if (count > 60) throw new ResponseStatusException(HttpStatus.TOO_MANY_REQUESTS);
-            var identity = new Identity(channel, user, sessionHash);
+            Long server = channel == null ? null : jdbc.query(
+                    "SELECT server_id FROM channels WHERE id=?", (row, index) -> row.getLong(1), channel)
+                    .stream().findFirst().orElseThrow(() -> new ResponseStatusException(HttpStatus.FORBIDDEN));
+            var identity = new Identity(channel, server, user, sessionHash);
             if (!allowed(identity)) throw new ResponseStatusException(HttpStatus.FORBIDDEN);
             return identity;
         } catch (NumberFormatException error) {

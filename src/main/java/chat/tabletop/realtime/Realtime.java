@@ -63,6 +63,14 @@ class Realtime implements MessageListener, SubscriptionListener {
         streams.remove(key);
     }
 
+    int connectionCount() {
+        return streams.size();
+    }
+
+    boolean canReportCapacity() {
+        return subscribedBefore.get() && !draining.get();
+    }
+
     @Override
     public void onMessage(Message notification, byte[] pattern) {
         byte[] body = notification.getBody();
@@ -87,6 +95,7 @@ class Realtime implements MessageListener, SubscriptionListener {
                     long channel = event.path("channelId").asLong();
                     if (channel > 0) broadcast(channel, new String(body, StandardCharsets.UTF_8));
                 }
+                case "realtime-placement" -> reconnectServer(event.path("serverId").asLong());
                 case "read" -> notifyAccountUnread(event.path("userId").asLong());
                 case "access" -> accessChanged(event.path("serverId").asLong(), event.path("formerMember").asLong());
                 default -> { }
@@ -197,6 +206,12 @@ class Realtime implements MessageListener, SubscriptionListener {
     void drain() {
         draining.set(true);
         reconnectClients();
+    }
+
+    private void reconnectServer(long server) {
+        for (var connection : streams.values()) {
+            if (Objects.equals(connection.identity().server(), server)) close(connection, End.RECONNECT);
+        }
     }
 
     private void reconnectClients() {
