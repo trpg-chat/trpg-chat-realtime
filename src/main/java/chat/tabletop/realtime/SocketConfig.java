@@ -86,7 +86,7 @@ class SocketConfig implements WebSocketConfigurer {
                     return false;
                 }
                 try {
-                    attributes.put("identity", access.connect(servlet.getServletRequest()));
+                    attributes.put("identity", access.connect(servlet.getServletRequest(), false));
                     return true;
                 } catch (ResponseStatusException error) {
                     response.setStatusCode(error.getStatusCode());

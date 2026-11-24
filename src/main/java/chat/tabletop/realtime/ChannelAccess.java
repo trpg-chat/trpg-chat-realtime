@@ -10,6 +10,7 @@ import java.time.Duration;
 import java.util.HexFormat;
 import java.util.List;
 import java.util.Optional;
+import java.util.Set;
 import org.springframework.dao.DataAccessException;
 import org.springframework.data.redis.core.StringRedisTemplate;
 import org.springframework.data.redis.core.script.RedisScript;
@@ -20,7 +21,7 @@ import org.springframework.web.server.ResponseStatusException;
 
 @Component
 class ChannelAccess {
-    record Identity(long channel, long user, String sessionHash) {}
+    record Identity(Long channel, Long server, long user, String sessionHash) {}
 
     private static final RedisScript<Long> RATE = RedisScript.of("""
             local count = redis.call('INCR', KEYS[1])
@@ -36,18 +37,21 @@ class ChannelAccess {
         this.redis = redis;
     }
 
-    Identity connect(HttpServletRequest request) {
+    Identity connect(HttpServletRequest request, boolean accountWide) {
         String sessionHash = sessionHash(request);
         if (sessionHash == null) throw new ResponseStatusException(HttpStatus.UNAUTHORIZED);
         try {
             long user = authenticatedUser(sessionHash)
                     .orElseThrow(() -> new ResponseStatusException(HttpStatus.UNAUTHORIZED));
             if (!sameOrigin(request)) throw new ResponseStatusException(HttpStatus.FORBIDDEN);
-            long channel = Long.parseLong(request.getParameter("channelId"));
+            Long channel = accountWide ? null : Long.valueOf(request.getParameter("channelId"));
             Long count = redis.execute(RATE, List.of("trpg:limit:socket:" + hash(Long.toString(user))), "60");
             if (count == null) throw new ResponseStatusException(HttpStatus.SERVICE_UNAVAILABLE);
             if (count > 60) throw new ResponseStatusException(HttpStatus.TOO_MANY_REQUESTS);
-            var identity = new Identity(channel, user, sessionHash);
+            Long server = channel == null ? null : jdbc.query(
+                    "SELECT server_id FROM channels WHERE id=?", (row, index) -> row.getLong(1), channel)
+                    .stream().findFirst().orElseThrow(() -> new ResponseStatusException(HttpStatus.FORBIDDEN));
+            var identity = new Identity(channel, server, user, sessionHash);
             if (!allowed(identity)) throw new ResponseStatusException(HttpStatus.FORBIDDEN);
             return identity;
         } catch (NumberFormatException error) {
@@ -65,16 +69,28 @@ class ChannelAccess {
     }
 
     boolean allowed(Identity identity) {
-        return Boolean.TRUE.equals(jdbc.queryForObject("""
-                SELECT EXISTS (
-                  SELECT 1 FROM channels c JOIN servers s ON s.id=c.server_id
-                  JOIN members m ON m.server_id=s.id JOIN users u ON u.id=m.user_id
-                  JOIN sessions auth ON auth.user_id=u.id
-                  WHERE c.id=? AND u.id=? AND auth.token_hash=? AND auth.expires_at>now()
-                    AND NOT s.disabled AND NOT c.archived AND NOT u.banned
-                    AND (NOT c.private_channel OR m.role IN ('ADMIN','OWNER'))
-                )
-                """, Boolean.class, identity.channel(), identity.user(), identity.sessionHash()));
+        if (identity.channel() == null) return authenticatedUser(identity.sessionHash()).isPresent();
+        return !allowedSessions(identity.channel(), List.of(identity.sessionHash())).isEmpty();
+    }
+
+    Set<String> allowedSessions(long channel, List<String> sessionHashes) {
+        return Set.copyOf(jdbc.queryForList("""
+                SELECT auth.token_hash FROM channels c JOIN servers s ON s.id=c.server_id
+                JOIN members m ON m.server_id=s.id JOIN users u ON u.id=m.user_id
+                JOIN sessions auth ON auth.user_id=u.id
+                WHERE c.id=? AND auth.token_hash=ANY(string_to_array(?, ',')) AND auth.expires_at>now()
+                  AND NOT s.disabled AND NOT c.archived AND NOT u.banned
+                  AND 'VIEW_CHANNEL'=ANY(trpg_channel_permissions(c.id,u.id))
+                """, String.class, channel, String.join(",", sessionHashes)));
+    }
+
+    Set<String> serverSessions(long server, List<String> sessionHashes) {
+        return Set.copyOf(jdbc.queryForList("""
+                SELECT auth.token_hash FROM members m JOIN users u ON u.id=m.user_id
+                JOIN sessions auth ON auth.user_id=u.id JOIN servers s ON s.id=m.server_id
+                WHERE m.server_id=? AND auth.token_hash=ANY(string_to_array(?, ','))
+                  AND auth.expires_at>now() AND NOT u.banned AND NOT s.disabled
+                """, String.class, server, String.join(",", sessionHashes)));
     }
 
     void touch(long user) {
