@@ -25,3 +25,7 @@ PORT=8081 java -jar target/trpg-realtime.jar
 Redis 主题为 `trpg-chat:realtime:v1`。类型为 `message` 的消息按频道推送，类型为 `access` 的消息触发权限复核。聊天历史以 PostgreSQL 记录为准。
 
 在 `dev` 积累和验证变更，按项目版本从 `dev` 提交至 `main` 的发布 PR，经明确批准后合并。
+
+## 许可证
+
+本仓库采用 [PolyForm Noncommercial License 1.0.0](LICENSE)。原版或改版的商业用途如超出公开许可范围，须另行取得书面授权。适用范围、历史版本与第三方授权见[许可证说明](LICENSE-SCOPE.md)。
